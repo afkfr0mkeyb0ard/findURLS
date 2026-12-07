@@ -1,523 +1,985 @@
-import requests
-import warnings
-import sys
-from urllib.parse import urlparse
-import urllib3
-from requests.packages.urllib3.exceptions import InsecureRequestWarning
-requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
+#!/usr/bin/env python3
+
+import argparse
 import re
+import sys
 import time
 import os
-import validators
+import threading
+import requests
 
-def exitAndHelp():
-    print('[-] Please enter a valid URL and check your parameters.')
-    print('Usage: python3 findUrls.py [-s] [-v] [-d 1] https://yourwebsite/')
-    print('       -s       Enable Spider mode. Will repeat the scan for every new URL found')
-    print('       -v       Enable Verbose mode. To display all found URLs')
-    print('       -d       Define the delay between two requests (seconds)')
-    sys.exit()
+from pathlib import Path
+from collections import deque
+from urllib.parse import (
+    urlparse,
+    urljoin,
+    urlunparse,
+    parse_qsl
+)
+from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
 
-for arg in sys.argv:
-    if arg.find("http:") != -1 or arg.find("https:") != -1:
-        BASE_URL = arg
 
-SPIDER = '-s' in sys.argv
-VERBOSE = '-v' in sys.argv
-DELAY = '-d' in sys.argv
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
-try:
-    url_check = urlparse(BASE_URL)
-    if DELAY :
-        DELAY_time = int(sys.argv[sys.argv.index('-d') + 1])
-except Exception as e:
-    exitAndHelp()
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) "
+    "AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
+)
 
-if url_check.scheme == '' or url_check.netloc == '' :
-    exitAndHelp()
+PRINT_LOCK = threading.Lock()
 
-if SPIDER:
-    print("[i] Using spidering mode (-s)")
-if VERBOSE:
-    print("[i] Using verbose mode (-v)")
-if DELAY:
-    print("[i] Using delay (" + str(DELAY_time) + " second)")
+SKIP_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp",
+    ".ico", ".svg", ".woff", ".woff2", ".ttf",
+    ".eot", ".pdf", ".zip", ".gz", ".mp4",
+    ".mp3", ".avi", ".mov", ".exe"
+}
 
-print(f'[+] Scanning url: {BASE_URL}')
-print('')
-print('-----------------------------------------------------------')
-DOMAIN = url_check.hostname
-FOUND_URLS = []
-DONE_URLS = []
-FOUND_POTENTIAL_PATHS = []
-FOUND_IPS = []
+TEXT_TYPES = (
+    "text/",
+    "application/javascript",
+    "application/x-javascript",
+    "application/json",
+    "application/xml"
+)
 
-CURRENT_DIR = os.getcwd()
-timestamp = str(time.time()).split(".")[0]
-OUTPUT_FOLDER = CURRENT_DIR + '/' + DOMAIN
-if not os.path.exists(OUTPUT_FOLDER):
-    os.makedirs(OUTPUT_FOLDER)
-OUTPUT_FILE_URLS = OUTPUT_FOLDER + '/urls_' + timestamp + '_' + DOMAIN + '.txt'
-OUTPUT_FILE_PATHS = OUTPUT_FOLDER + '/potential_paths_' + timestamp + '_' + DOMAIN + '.txt'
-OUTPUT_FILE_IPS = OUTPUT_FOLDER + '/ips_' + timestamp + '_' + DOMAIN + '.txt'
+
+def log(message):
+    with PRINT_LOCK:
+        print(message)
+
+
+# ============================================================
+# CRAWLER
+# ============================================================
+
+class WebCrawler:
+
+    def __init__(
+        self,
+        target,
+        spider=False,
+        verbose=False,
+        delay=0.3,
+        timeout=15,
+        proxy=None,
+        insecure=False,
+        user_agent=DEFAULT_USER_AGENT,
+        max_pages=1000
+    ):
+
+        self.target = target
+        self.spider = spider
+        self.verbose = verbose
+        self.delay = delay
+        self.timeout = timeout
+        self.max_pages = max_pages
+
+        self.parsed_target = urlparse(target)
+
+        self.domain = self.parsed_target.hostname
+        self.origin = (
+            self.parsed_target.scheme,
+            self.parsed_target.hostname,
+            self.parsed_target.port
+        )
+
+        self.session = requests.Session()
+        self.session.trust_env = False
+
+        self.session.headers.update({
+            "User-Agent": user_agent
+        })
+
+        self.session.verify = not insecure
+
+        if proxy:
+            self.session.proxies = {
+                "http": proxy,
+                "https": proxy
+            }
+
+        adapter = HTTPAdapter(
+            pool_connections=5,
+            pool_maxsize=5,
+            max_retries=0
+        )
+
+        self.session.mount("http://", adapter)
+        self.session.mount("https://", adapter)
+
+        self.queue = deque()
+        self.queued = set()
+        self.visited = set()
+
+        self.found_urls = set()
+        self.found_js = set()
+        self.found_ips = set()
+
+        # Endpoint structure:
+        #
+        # endpoint = {
+        #     "method": GET / POST / UNKNOWN,
+        #     "url": endpoint URL,
+        #     "params": set(),
+        #     "sources": set()
+        # }
+
+        self.endpoints = {}
+
+        self.script_dir = Path.cwd()
+
+        self.output_dir = (
+            self.script_dir / self.domain
+        )
+
+        self.output_dir.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        timestamp = str(int(time.time()))
+
+        self.output_urls = (
+            self.output_dir /
+            f"urls_{timestamp}.txt"
+        )
+
+        self.output_js = (
+            self.output_dir /
+            f"javascript_{timestamp}.txt"
+        )
+
+        self.output_endpoints = (
+            self.output_dir /
+            f"endpoints_{timestamp}.txt"
+        )
+
+        self.output_ips = (
+            self.output_dir /
+            f"ips_{timestamp}.txt"
+        )
+
+    # ========================================================
+    # URL MANAGEMENT
+    # ========================================================
+
+    def normalize_url(self, url, current_url):
+
+        if not url:
+            return None
+
+        url = url.strip()
+        url = url.replace("&amp;", "&")
+        url = url.replace("\\/", "/")
+
+        if not url:
+            return None
+
+        if url.startswith((
+            "javascript:",
+            "data:",
+            "mailto:",
+            "tel:",
+            "blob:",
+            "#"
+        )):
+            return None
+
+        try:
+
+            result = urljoin(current_url, url)
+
+            parsed = urlparse(result)
+
+            if parsed.scheme not in ("http", "https"):
+                return None
+
+            if not parsed.hostname:
+                return None
+
+            # Remove fragments, preserving query parameters.
+
+            result = urlunparse((
+                parsed.scheme,
+                parsed.netloc,
+                parsed.path,
+                parsed.params,
+                parsed.query,
+                ""
+            ))
+
+            return result
+
+        except Exception:
+            return None
+
+    def is_same_origin(self, url):
+
+        parsed = urlparse(url)
+
+        return (
+            parsed.scheme,
+            parsed.hostname,
+            parsed.port
+        ) == self.origin
+
+    def is_skippable(self, url):
+
+        extension = Path(
+            urlparse(url).path
+        ).suffix.lower()
+
+        return extension in SKIP_EXTENSIONS
+
+    # ========================================================
+    # ENDPOINT MANAGEMENT
+    # ========================================================
+
+    def add_endpoint(
+        self,
+        url,
+        method="GET",
+        params=None,
+        source="unknown"
+    ):
+
+        parsed = urlparse(url)
+
+        endpoint_url = urlunparse((
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path,
+            parsed.params,
+            "",
+            ""
+        ))
+
+        key = (method.upper(), endpoint_url)
+
+        if key not in self.endpoints:
+
+            self.endpoints[key] = {
+                "method": method.upper(),
+                "url": endpoint_url,
+                "params": set(),
+                "sources": set()
+            }
+
+        endpoint = self.endpoints[key]
+
+        if params:
+            endpoint["params"].update(params)
+
+        endpoint["sources"].add(source)
+
+        # Extract GET parameters from the URL.
+
+        if method.upper() == "GET":
+
+            query_params = parse_qsl(
+                parsed.query,
+                keep_blank_values=True
+            )
+
+            for name, value in query_params:
+                endpoint["params"].add(name)
+
+    # ========================================================
+    # DISCOVER URL
+    # ========================================================
+
+    def discover_url(
+        self,
+        url,
+        source="unknown",
+        method="GET",
+        params=None
+    ):
+
+        normalized = self.normalize_url(
+            url,
+            self.target
+        )
+
+        if not normalized:
+            return
+
+        if not self.is_same_origin(normalized):
+            return
+
+        self.found_urls.add(normalized)
+
+        self.add_endpoint(
+            normalized,
+            method,
+            params,
+            source
+        )
+
+        if normalized.lower().endswith(
+            (".js", ".mjs")
+        ):
+            self.found_js.add(normalized)
+
+        if self.verbose:
+            log(f"[URL] {normalized}")
+
+        extension = Path(
+            urlparse(normalized).path
+        ).suffix.lower()
+
+        # Always fetch discovered JS and CSS resources.
+        # Other pages are recursively fetched in Spider mode.
+
+        should_fetch = (
+            extension in (".js", ".mjs", ".css")
+            or (
+                self.spider
+                and not self.is_skippable(normalized)
+            )
+        )
+
+        if (
+            should_fetch
+            and normalized not in self.visited
+            and normalized not in self.queued
+        ):
+
+            if len(self.visited) + len(self.queued) < self.max_pages:
+                self.queue.append(normalized)
+                self.queued.add(normalized)
+
+    # ========================================================
+    # HTTP REQUEST
+    # ========================================================
+
+    def request(self, url):
+
+        try:
+
+            response = self.session.get(
+                url,
+                timeout=self.timeout,
+                allow_redirects=True,
+                stream=True
+            )
+
+            # Do not download unlimited response bodies.
+
+            max_size = 5 * 1024 * 1024
+
+            content_length = response.headers.get(
+                "Content-Length"
+            )
+
+            if content_length:
+                if int(content_length) > max_size:
+                    log(f"[!] Response too large: {url}")
+                    response.close()
+                    return None
+
+            content = bytearray()
+
+            for chunk in response.iter_content(16384):
+
+                content.extend(chunk)
+
+                if len(content) > max_size:
+                    log(f"[!] Response too large: {url}")
+                    response.close()
+                    return None
+
+            response._content = bytes(content)
+
+            response.close()
+
+            return response
+
+        except requests.RequestException as error:
+
+            log(f"[-] Request error: {url}")
+            log(f"    {error}")
+
+            return None
+
+    # ========================================================
+    # HTML PARSER
+    # ========================================================
+
+    def parse_html(self, content, current_url):
+
+        soup = BeautifulSoup(
+            content,
+            "html.parser"
+        )
+
+        # Standard links and resources.
+
+        attributes = [
+            ("a", "href"),
+            ("link", "href"),
+            ("script", "src"),
+            ("iframe", "src"),
+            ("frame", "src"),
+            ("img", "src"),
+            ("source", "src"),
+            ("video", "src"),
+            ("audio", "src"),
+            ("object", "data"),
+            ("embed", "src")
+        ]
+
+        for tag_name, attribute in attributes:
+
+            for tag in soup.find_all(tag_name):
+
+                value = tag.get(attribute)
+
+                if value:
+
+                    self.discover_url(
+                        value,
+                        source="html"
+                    )
+
+        # Forms: observe GET and POST parameters.
+        # Forms are NOT submitted.
+
+        for form in soup.find_all("form"):
+
+            action = form.get("action") or current_url
+
+            method = form.get(
+                "method",
+                "GET"
+            ).upper()
+
+            if method not in ("GET", "POST"):
+                continue
+
+            form_url = self.normalize_url(
+                action,
+                current_url
+            )
+
+            if not form_url:
+                continue
+
+            if not self.is_same_origin(form_url):
+                continue
+
+            params = set()
+
+            for field in form.find_all([
+                "input",
+                "select",
+                "textarea",
+                "button"
+            ]):
+
+                name = field.get("name")
+
+                if not name:
+                    continue
+
+                # Ignore disabled fields and submit controls.
+                if field.has_attr("disabled"):
+                    continue
+
+                field_type = field.get(
+                    "type",
+                    ""
+                ).lower()
+
+                if field_type in (
+                    "submit",
+                    "button",
+                    "reset",
+                    "image",
+                    "file"
+                ):
+                    continue
+
+                params.add(name)
+
+            self.add_endpoint(
+                form_url,
+                method=method,
+                params=params,
+                source="html_form"
+            )
+
+            self.found_urls.add(form_url)
+
+            log(
+                f"[FORM] {method} {form_url} "
+                f"({len(params)} parameter(s))"
+            )
+
+    # ========================================================
+    # JAVASCRIPT PARSER
+    # ========================================================
+
+    def parse_javascript(self, content, current_url):
+
+        patterns = [
+
+            # import ... from "..."
+            r'''import\s+.*?\s+from\s*["']([^"']+)["']''',
+
+            # import("...")
+            r'''import\s*\(\s*["']([^"']+)["']\s*\)''',
+
+            # export ... from "..."
+            r'''export\s+.*?\s+from\s*["']([^"']+)["']''',
+
+            # fetch("...")
+            r'''fetch\s*\(\s*["']([^"']+)["']''',
+
+            # axios.get("...")
+            r'''axios\.(?:get|post|put|delete|patch)\s*\(\s*["']([^"']+)["']''',
+
+            # XHR open("GET", "...")
+            r'''\.open\s*\(\s*["'](?:GET|POST|PUT|DELETE|PATCH)["']\s*,\s*["']([^"']+)["']''',
+
+            # Absolute HTTP URLs.
+            r'''["']((?:https?:)?//[^"']+)["']''',
+
+            # Relative API paths.
+            r'''["']((?:/|\./|\.\./)[^"']+)["']'''
+        ]
+
+        discovered = set()
+
+        for pattern in patterns:
+
+            matches = re.findall(
+                pattern,
+                content,
+                re.IGNORECASE
+            )
+
+            for match in matches:
+
+                url = self.normalize_url(
+                    match,
+                    current_url
+                )
+
+                if not url:
+                    continue
+
+                if not self.is_same_origin(url):
+                    continue
+
+                discovered.add(url)
+
+        for url in discovered:
+
+            # Static JS routes are not automatically assumed
+            # to use GET or POST.
+
+            self.discover_url(
+                url,
+                source="javascript",
+                method="UNKNOWN"
+            )
+
+    # ========================================================
+    # CSS PARSER
+    # ========================================================
+
+    def parse_css(self, content, current_url):
+
+        patterns = [
+
+            r'''url\(\s*["']?([^)"']+)["']?\s*\)''',
+
+            r'''@import\s+["']([^"']+)["']'''
+        ]
+
+        for pattern in patterns:
+
+            for match in re.findall(
+                pattern,
+                content,
+                re.IGNORECASE
+            ):
+
+                self.discover_url(
+                    match,
+                    source="css"
+                )
+
+    # ========================================================
+    # IP EXTRACTION
+    # ========================================================
+
+    def extract_ips(self, content):
+
+        pattern = (
+            r'(?<![\d.])'
+            r'(?:\d{1,3}\.){3}\d{1,3}'
+            r'(?![\d.])'
+        )
+
+        import ipaddress
+
+        for ip in re.findall(pattern, content):
+
+            try:
+                ipaddress.ip_address(ip)
+                self.found_ips.add(ip)
+
+            except ValueError:
+                pass
+
+    # ========================================================
+    # CONTENT PROCESSING
+    # ========================================================
+
+    def process_response(self, response):
+
+        current_url = response.url
+
+        if not self.is_same_origin(current_url):
+            return
+
+        content_type = response.headers.get(
+            "Content-Type",
+            ""
+        ).lower()
+
+        content = response.text
+
+        self.extract_ips(content)
+
+        parsed_path = urlparse(
+            current_url
+        ).path.lower()
+
+        # Explicit extension detection.
+
+        if parsed_path.endswith((".js", ".mjs")):
+
+            self.parse_javascript(
+                content,
+                current_url
+            )
+
+            return
+
+        if parsed_path.endswith(".css"):
+
+            self.parse_css(
+                content,
+                current_url
+            )
+
+            return
+
+        # Content-Type detection.
+
+        if (
+            "javascript" in content_type
+            or "ecmascript" in content_type
+        ):
+
+            self.parse_javascript(
+                content,
+                current_url
+            )
+
+        elif "text/css" in content_type:
+
+            self.parse_css(
+                content,
+                current_url
+            )
+
+        elif (
+            "html" in content_type
+            or not content_type
+        ):
+
+            self.parse_html(
+                content,
+                current_url
+            )
+
+    # ========================================================
+    # OUTPUT
+    # ========================================================
+
+    def write_output(self):
+
+        # All discovered URLs.
+
+        with open(
+            self.output_urls,
+            "w",
+            encoding="utf-8"
+        ) as file:
+
+            for url in sorted(self.found_urls):
+                file.write(url + "\n")
+
+        # JavaScript files.
+
+        with open(
+            self.output_js,
+            "w",
+            encoding="utf-8"
+        ) as file:
+
+            for url in sorted(self.found_js):
+                file.write(url + "\n")
+
+        # Raw endpoint inventory.
+
+        with open(
+            self.output_endpoints,
+            "w",
+            encoding="utf-8"
+        ) as file:
+
+            for key in sorted(self.endpoints):
+
+                endpoint = self.endpoints[key]
+
+                file.write(
+                    f"{endpoint['method']} "
+                    f"{endpoint['url']}\n"
+                )
+
+                if endpoint["params"]:
+
+                    file.write(
+                        "    Parameters: "
+                        + ", ".join(
+                            sorted(endpoint["params"])
+                        )
+                        + "\n"
+                    )
+
+                if endpoint["sources"]:
+
+                    file.write(
+                        "    Sources: "
+                        + ", ".join(
+                            sorted(endpoint["sources"])
+                        )
+                        + "\n"
+                    )
+
+                file.write("\n")
+
+        # Potential IPs.
+
+        with open(
+            self.output_ips,
+            "w",
+            encoding="utf-8"
+        ) as file:
+
+            for ip in sorted(self.found_ips):
+                file.write(ip + "\n")
+
+    # ========================================================
+    # MAIN LOOP
+    # ========================================================
+
+    def run(self):
+
+        log("[*] Web Endpoint Discovery")
+        log(f"[*] Target: {self.target}")
+        log(f"[*] Spider: {self.spider}")
+        log(f"[*] Delay: {self.delay}s")
+        log(f"[*] Maximum pages: {self.max_pages}")
+
+        log("-" * 60)
+
+        self.discover_url(
+            self.target,
+            source="target"
+        )
+
+        # Initial target is always scanned.
+
+        while self.queue:
+
+            url = self.queue.popleft()
+            self.queued.discard(url)
+
+            if url in self.visited:
+                continue
+
+            if len(self.visited) >= self.max_pages:
+                log("[!] Maximum page limit reached")
+                break
+
+            self.visited.add(url)
+
+            if self.delay:
+                time.sleep(self.delay)
+
+            log("")
+            log(f"[+] Scanning: {url}")
+
+            response = self.request(url)
+
+            if response is None:
+                continue
+
+            log(
+                f"[HTTP] {response.status_code} "
+                f"{response.url}"
+            )
+
+            self.process_response(response)
+
+            # Save progressively.
+
+            self.write_output()
+
+        self.write_output()
+
+        log("")
+        log("=" * 60)
+        log("[+] SCAN COMPLETED")
+        log("=" * 60)
+
+        log(f"[+] URLs discovered: {len(self.found_urls)}")
+        log(f"[+] JS files: {len(self.found_js)}")
+        log(f"[+] Endpoints: {len(self.endpoints)}")
+        log(f"[+] IPs: {len(self.found_ips)}")
+        log("")
+        log(f"[+] URLs: {self.output_urls}")
+        log(f"[+] JavaScript: {self.output_js}")
+        log(f"[+] Endpoints: {self.output_endpoints}")
+        log(f"[+] IPs: {self.output_ips}")
+
+
+# ============================================================
+# ARGUMENTS
+# ============================================================
 
 def main():
-    global FOUND_URLS,DONE_URLS,FOUND_IPS,FOUND_POTENTIAL_PATHS
 
-    content = makeRequest(BASE_URL)
-    urls = getURLS(content)
-    urls = removeDuplicatesList(urls)
-    urls = buildURLS(urls,BASE_URL)
-    urls = excludeOtherDomainsURLS(urls,BASE_URL)
+    parser = argparse.ArgumentParser(
+        description="Web URL, Endpoint and Parameter Discovery"
+    )
 
-    FOUND_URLS = FOUND_URLS + urls
+    parser.add_argument(
+        "url",
+        help="Target URL (authorized testing only)"
+    )
 
-    writeURLStoFile(FOUND_URLS)
-    writePathstoFile(FOUND_POTENTIAL_PATHS)
-    
-    DONE_URLS.append(BASE_URL)
-    
-    if len(FOUND_URLS) == 0 :
-        print('[-] No new URL found, try another URL')
-        sys.exit()
-    else:
-        print('[+] New URL found: ' + str(len(FOUND_URLS)))
-        if VERBOSE:
-            printAllElementsOfList(FOUND_URLS)
+    parser.add_argument(
+        "-s",
+        "--spider",
+        action="store_true",
+        help="Recursively crawl internal pages"
+    )
 
-    ips = getIPS(content)
-    if len(ips) != 0:
-        for ip in ips:
-            print('[?] Potential IP found: ' + str(ip))
-            FOUND_IPS.append(str(ip))
-        writeIPStoFile(FOUND_IPS)
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Display discovered URLs"
+    )
 
-    newurlsfound = True
-    if SPIDER :                                             #if Spider mode activated
-        while newurlsfound :                                #while we find new URLS
-            newurlsfound = False
-            for url in FOUND_URLS :
-                if DELAY :
-                    time.sleep(DELAY_time)
-                url = url.split('#')[0]
-                url_path = urlparse(url).path
-                if url not in DONE_URLS \
-                and (url_path.split(".")[-1] != 'png' \
-                and url_path.split(".")[-1] != 'css' \
-                and url_path.split(".")[-1] != 'svg' \
-                and url_path.split(".")[-1] != 'jpg' \
-                and url_path.split(".")[-1] != 'jpeg' \
-                and url_path.split(".")[-1] != 'ico') \
-                and url.find(":javascript:") == -1 :
-                    print('')
-                    print(f'[+] Scanning url: {url}')
-                    content = makeRequest(url)
-                    urls = getURLS(content)
-                    urls = removeDuplicatesList(urls)
-                    urls = buildURLS(urls,url)
-                    urls = excludeOtherDomainsURLS(urls,BASE_URL)
-                    new_urls = getNewURLS(urls)
-                    
-                    if len(new_urls) != 0 :
-                        newurlsfound = True                       # to continue spidering
-                        for new_url in new_urls:
-                            FOUND_URLS.append(new_url)
-                        writeURLStoFile(FOUND_URLS)             # to save already discovered urls
-                        print('[+] New URL found: ' + str(len(new_urls)))
-                        if VERBOSE:
-                            printAllElementsOfList(new_urls)
-                    else:
-                        print('[-] No new URL found, trying next one.')
-                    DONE_URLS.append(url)
-                    
-                    #Writing found IPS to file
-                    ips = getIPS(content)
-                    if len(ips) != 0:
-                        for ip in ips:
-                            print('[?] Potential IP found: ' + str(ip))
-                            FOUND_IPS.append(str(ip))
-                        writeIPStoFile(FOUND_IPS)
+    parser.add_argument(
+        "-d",
+        "--delay",
+        type=float,
+        default=0.3,
+        help="Delay between requests (default: 0.3)"
+    )
 
-        writeURLStoFile(FOUND_URLS) # Writting urls into a file
-        writePathstoFile(FOUND_POTENTIAL_PATHS) # Writting other potential paths into a file
-        print('')
-        print(f'[+] File written to {OUTPUT_FILE_URLS}')
-        print('')
+    parser.add_argument(
+        "-t",
+        "--timeout",
+        type=int,
+        default=15,
+        help="HTTP timeout (default: 15)"
+    )
 
-#Make an HTTP request and returns the page content
-#(string -> string)
-def makeRequest(url):
-    rheaders = {'User-Agent':'Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:157.0) Gecko/20100101 Firefox/157.0'}
+    parser.add_argument(
+        "-x",
+        "--proxy",
+        help="HTTP proxy (Burp/ZAP)"
+    )
+
+    parser.add_argument(
+        "-k",
+        "--insecure",
+        action="store_true",
+        help="Disable TLS verification"
+    )
+
+    parser.add_argument(
+        "-A",
+        "--user-agent",
+        default=DEFAULT_USER_AGENT,
+        help="Custom User-Agent"
+    )
+
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=1000,
+        help="Maximum number of fetched resources"
+    )
+
+    args = parser.parse_args()
+
+    parsed = urlparse(args.url)
+
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+    ):
+        parser.error("Invalid target URL")
+
+    if args.delay < 0:
+        parser.error("Delay cannot be negative")
+
+    if args.timeout <= 0 or args.max_pages <= 0:
+        parser.error("Timeout and max-pages must be positive")
+
+    crawler = WebCrawler(
+        target=args.url,
+        spider=args.spider,
+        verbose=args.verbose,
+        delay=args.delay,
+        timeout=args.timeout,
+        proxy=args.proxy,
+        insecure=args.insecure,
+        user_agent=args.user_agent,
+        max_pages=args.max_pages
+    )
+
     try:
-        r = requests.get(url,headers=rheaders,verify=False)
-        response = r.text
-        return response
-    except Exception as e:
-        print("[-] Error while requesting " + url)
-        print(str(e))
-        return None
 
-#Print all elements of a list (one per line)
-#(list -> none)
-def printAllElementsOfList(table):
-    temp = table.copy()
-    temp = list(set(temp))
-    temp.sort()
-    for el in temp:
-        print(el)
+        crawler.run()
 
-#Write IPS into a file
-#(dic -> none)
-def writeIPStoFile(ips_list):
-    file = open(OUTPUT_FILE_IPS,'w+',encoding='utf-8')
-    temp = ips_list.copy()
-    temp = list(set(temp))
-    temp.sort()
-    for ip in temp :
-        file.write(ip + '\n')
-    file.close()
+    except KeyboardInterrupt:
 
-#Write potential paths into a file
-#(list -> none)
-def writePathstoFile(path_list):
-    file = open(OUTPUT_FILE_PATHS,'w+',encoding='utf-8')
-    temp = path_list.copy()
-    temp = list(set(temp))
-    temp.sort()
-    for path in temp :
-        file.write(path + '\n')
-    file.close()
+        print("\n[!] Scan interrupted")
 
-#Write URLS into a file
-#(list -> none)
-def writeURLStoFile(url_list):
-    file = open(OUTPUT_FILE_URLS,'w+',encoding='utf-8')
-    temp = url_list.copy()
-    temp = list(set(temp))
-    temp.sort()
-    for url in temp :
-        file.write(url + '\n')
-    file.close()
+        crawler.write_output()
 
-#Return a list with the new URLS only
-#(list --> list)
-def getNewURLS(url_list):
-    result = []
-    for link in url_list :
-        if link.find("#") == -1 :
-            if link not in FOUND_URLS :
-                result.append(link)
-        else:
-            if link.split("#")[0] not in FOUND_URLS :
-                result.append(link.split("#")[0])
-    return result
+        print("[+] Partial results saved")
 
-#Return a list of the URLS found in a page (parsed from the HTTP response)
-#(str --> list)
-def getURLS(content):
-    result = []
+    finally:
 
-    ### Search in HTML content
-    for link in findPattern(r'href\=\"([^"]+)"',content):  #href="http://example.com"
-        result.append(link)
+        crawler.session.close()
 
-    for link in findPattern(r"href\=\'([^']+)'",content):  #href='http://example.com'
-        result.append(link)
 
-    for link in findPattern(r'src\=\"([^"]+)"',content):  #src="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"src\=\'([^']+)'",content):  #src='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'action\=\"([^"]+)"',content):  #action="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"action\=\'([^']+)'",content):  #action='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r"codebase\=\'([^']+)'",content):  #codebase='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'codebase\=\"([^"]+)"',content):  #codebase="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"cite\=\'([^']+)'",content):  #cite='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'cite\=\"([^"]+)"',content):  #cite="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"background\=\'([^']+)'",content):  #background='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'background\=\"([^"]+)"',content):  #background="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"longdesc\=\'([^']+)'",content):  #longdesc='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'longdesc\=\"([^"]+)"',content):  #longdesc="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"profile\=\'([^']+)'",content):  #profile='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'profile\=\"([^"]+)"',content):  #profile="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"classid\=\'([^']+)'",content):  #classid='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'classid\=\"([^"]+)"',content):  #classid="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"data\=\'([^']+)'",content):  #data='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'data\=\"([^"]+)"',content):  #data="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"formaction\=\'([^']+)'",content):  #formaction='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'formaction\=\"([^"]+)"',content):  #formaction="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"icon\=\'([^']+)'",content):  #icon='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'icon\=\"([^"]+)"',content):  #icon="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"manifest\=\'([^']+)'",content):  #manifest='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'manifest\=\"([^"]+)"',content):  #manifest="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"poster\=\'([^']+)'",content):  #poster='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'poster\=\"([^"]+)"',content):  #poster="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"archive\=\'([^']+)'",content):  #archive='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'archive\=\"([^"]+)"',content):  #archive="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r'content\=\"(https?\:[^"]+)"',content):  #content="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"content\=\'(https?\:[^']+)'",content):  #content='http://example.com'
-        result.append(link)
-    
-    for link in findPattern(r"<loc>(https?[^<]+)<\/loc>",content):  #<loc>https://example.com</loc>
-        result.append(link)
-
-    ### Search in JS content
-
-    for link in findPattern(r'\:\s*"(https?\:[^"]+)"',content): #:"http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"\:\s*'(https?\:[^']+)'",content): #:'http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'\=\s*"(https?\:[^"]+)"',content): #="http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"\=\s*'(https?\:[^']+)'",content): #='http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'\+\s*"(https?\:[^"]+)"',content): #+"http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"\+\s*'(https?\:[^']+)'",content): #+'http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'\:\s*"(\/[^"]+)"',content):      #:"/api/event"
-        result.append(link)
-
-    for link in findPattern(r"\:\s*'(\/[^']+)'",content):      #:'/api/event'
-        result.append(link)
-
-    for link in findPattern(r'\=\s*"(\/[^"]+)"',content):    #="/api/event"
-        result.append(link)
-
-    for link in findPattern(r"\=\s*'(\/[^']+)'",content):    #='/api/event'
-        result.append(link)
-
-    for link in findPattern(r'\+\s*"(\/[^"]+)"',content):    #+"/api/event"
-        result.append(link)
-
-    for link in findPattern(r"\+\s*'(\/[^']+)'",content):    #+'/api/event'
-        result.append(link)
-
-    for link in findPattern(r'\(\"(https?\:[^"]+)\"',content):    #("http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"\(\'(https?\:[^']+)\'",content):    #('http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'\s+\"(https?\:[^"]+)\"',content):    # "http://example.com"
-        result.append(link)
-
-    for link in findPattern(r"\s+\'(https?\:[^']+)\'",content):    # 'http://example.com'
-        result.append(link)
-
-    for link in findPattern(r'\"(\/[^\s\;\"]+)\"',content):    # "/users/me"
-        result.append(link)
-
-    for link in findPattern(r"\'(\/[^\s\;\']+)\'",content):    # '/users/me'
-        result.append(link)
-
-    return result
-
-#Return a list of the IP found in a page (parsed from the HTTP response)
-#(str --> list)
-def getIPS(content):
-    result = []
-    for ip in findPattern(r"[^\d\.]([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})[^\d\.]",content):
-        if validators.ip_address.ipv4(ip):
-            result.append(ip)
-    return result
-
-#Delete duplicates in a list 
-#(list --> list)
-def removeDuplicatesList(url_list):
-    result = url_list.copy()
-    return list(set(result))
-
-#Build an URL from urlparse elements
-#(string,string,string,string,string,string -> string)
-def buildURL(scheme,netloc,path='',params='',query='',fragment=''):
-    url = scheme + "://" + netloc
-    if path != '' :
-        url = url + path
-    if params != '' :
-        url = url + ';' + params
-    if query != '' :
-        url = url + '?' + query
-    if fragment != '' :
-        url = url + '#' + fragment
-    return url
-
-#Build URLS for non url links (#, /path/, ...)
-#(list,string --> list)
-def buildURLS(url_list,current_url):
-    global FOUND_POTENTIAL_PATHS
-    result = []
-    for link in url_list :
-        link = link.replace("&amp;","&")
-        built_scheme = urlparse(link).scheme if urlparse(link).scheme != '' else urlparse(current_url).scheme
-        built_netloc = urlparse(link).netloc if urlparse(link).netloc != '' else urlparse(current_url).netloc
-        built_path = urlparse(link).path
-        built_params = urlparse(link).params
-        built_query = urlparse(link).query.replace(' ','%20')
-        built_fragment = urlparse(link).fragment
-        if link is None or len(link) == 0 or link == " ":
-            pass
-        elif len(link) == 1 :
-            if link == '/' :
-                new_url = buildURL(scheme=built_scheme,netloc=built_netloc,path='/')
-            else:
-                new_url = buildURL(scheme=built_scheme,netloc=built_netloc,path='/' + link)
-            if validators.url(new_url) :
-                result.append(new_url)
-            else:
-                print("[-] Invalid URL found: " + new_url)
-        elif link[:2] == '//' and link[:3] != '///' :
-            new_url = buildURL(scheme=built_scheme,netloc=built_netloc,path=built_path,params=built_params,query=built_query,fragment=built_fragment)
-            if validators.url(new_url) :
-                result.append(new_url)
-            else:
-                print("[-] Invalid URL found: " + new_url)
-        elif link[:2] == './' :
-            new_path = os.path.dirname(urlparse(current_url).path) + link.replace('./','/',count=1)
-            new_url = buildURL(scheme=built_scheme,netloc=built_netloc,path=new_path,params=built_params,query=built_query,fragment=built_fragment)
-            if validators.url(new_url) :
-                result.append(new_url)
-            else:
-                print("[-] Invalid URL found: " + new_url)
-        elif link[0] == '/' :
-            split_link = link.split('/')
-            if urlparse(current_url).hostname in split_link[1] :
-                print("[-] Invalid link found: " + link)
-            else:
-                new_url = buildURL(scheme=built_scheme,netloc=built_netloc,path=built_path,params=built_params,query=built_query,fragment=built_fragment)
-                if validators.url(new_url) :
-                    result.append(new_url)
-                else:
-                    print("[?] Potential path found " + link)
-                    if link not in FOUND_POTENTIAL_PATHS:
-                        FOUND_POTENTIAL_PATHS.append(link)
-        elif link[0] == "#" or link[0] == "?" or link[0] == "@" or link[0] == ":" :
-            new_url = buildURL(scheme=built_scheme,netloc=built_netloc,path=built_path,params=built_params,query=built_query,fragment=built_fragment)
-            if validators.url(new_url) :
-                result.append(new_url)
-            else:
-                print("[-] Invalid URL found: " + new_url)
-        elif link[:4] == 'http' :
-            new_link = cleanJSUrl(link)
-            new_link = new_link.replace("\\/","/")
-            built_scheme = urlparse(new_link).scheme
-            built_netloc = urlparse(new_link).netloc
-            built_path = urlparse(new_link).path
-            built_params = urlparse(new_link).params
-            built_query = urlparse(new_link).query
-            built_fragment = urlparse(new_link).fragment
-            new_url = buildURL(scheme=built_scheme,netloc=built_netloc,path=built_path,params=built_params,query=built_query,fragment=built_fragment)
-            if validators.url(new_url) :
-                result.append(new_url)
-            else:
-                print("[-] Invalid URL found: " + link)
-        elif link[:11] == "javascript:" :
-            new_url = current_url + ':' + link
-            result.append(new_url)
-        elif link[:10] == "data:image" :
-            pass
-        elif validators.url(link) :
-            result.append(link)  
-        elif validators.url(buildURL(scheme=built_scheme,netloc=built_netloc,path=built_path,params=built_params,query=built_query,fragment=built_fragment)) :
-            result.append(buildURL(scheme=built_scheme,netloc=built_netloc,path=built_path,params=built_params,query=built_query,fragment=built_fragment))
-        elif validators.url(buildURL(scheme=built_scheme,netloc=built_netloc,path='/'+built_path,params=built_params,query=built_query,fragment=built_fragment)) :
-            result.append(buildURL(scheme=built_scheme,netloc=built_netloc,path='/'+built_path,params=built_params,query=built_query,fragment=built_fragment))
-        else:
-            print("[-] Invalid URL found: " + link)
-    return result
-
-#Return a clean URL ('http://myexample.com' + '/file' -> http://myexample.com/file)
-#(string ---> string)
-def cleanJSUrl(url):
-    result = url
-    find1 = re.search(r"\'\s*\+\s*\'",result)
-    if find1 : #check if link found in JS: 'https://' + 'mydomain.com?example=1'
-        result = re.sub(r"\'\s*\+\s*\'",'',result)
-    find2 = re.search(r'\"\s*\+\s*\"',result)
-    if find2 : #check if link found in JS: "https://" + "mydomain.com?example=1"
-        result = re.sub(r'\"\s*\+\s*\"',result,'',result)
-    return result
-
-#Return a list of all URLs that match the pattern
-#(string,string ---> list)
-def findPattern(pattern,content):
-    compiled = re.compile(r''+pattern+'')
-    urls = compiled.findall(content)
-    urls = list(set(urls))
-    return urls
-
-#Exlude URLS from other domains
-#(list --> list)
-def excludeOtherDomainsURLS(url_list,base_url):
-    result = []
-    for link in url_list :
-        if urlparse(link).hostname == DOMAIN :
-            result.append(link)
-    return result
-
-if __name__ == '__main__' :
+if __name__ == "__main__":
     main()
-    print('-----------------------------------------------------------')
-    print('')
