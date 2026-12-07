@@ -147,7 +147,7 @@ def main():
 #Make an HTTP request and returns the page content
 #(string -> string)
 def makeRequest(url):
-    rheaders = {'User-agent':'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36'}
+    rheaders = {'User-Agent':'Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:157.0) Gecko/20100101 Firefox/157.0'}
     try:
         r = requests.get(url,headers=rheaders,verify=False)
         response = r.text
