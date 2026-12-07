@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
 
 import argparse
-import re
-import sys
-import time
-import os
-import threading
+import os 
+import re 
+import sys 
+import time 
+import threading 
+import ipaddress
+
+from pathlib import Path 
+from collections import defaultdict 
+from urllib.parse import ( urljoin, urlparse, urldefrag, parse_qsl, unquote )
+
 import requests
 
-from pathlib import Path
-from collections import deque
-from urllib.parse import (
-    urlparse,
-    urljoin,
-    urlunparse,
-    parse_qsl
-)
 from bs4 import BeautifulSoup
 from requests.adapters import HTTPAdapter
+
+from urllib3.exceptions import InsecureRequestWarning
+requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 
 # ============================================================
@@ -38,18 +39,10 @@ SKIP_EXTENSIONS = {
     ".mp3", ".avi", ".mov", ".exe"
 }
 
-TEXT_TYPES = (
-    "text/",
-    "application/javascript",
-    "application/x-javascript",
-    "application/json",
-    "application/xml"
-)
+JS_EXTENSIONS = {".js", ".mjs"}
 
+STATIC_ATTRIBUTES = [ "href", "src", "action", "data", "poster", "formaction", "cite", "background" ]
 
-def log(message):
-    with PRINT_LOCK:
-        print(message)
 
 
 # ============================================================
@@ -62,36 +55,101 @@ class WebCrawler:
         self,
         target,
         spider=False,
+        dynamic=False,
         verbose=False,
         delay=0.3,
         timeout=15,
         proxy=None,
         insecure=False,
         user_agent=DEFAULT_USER_AGENT,
-        max_pages=1000
+        max_pages=1000,
+        threads=1
     ):
 
         self.target = target
         self.spider = spider
+        self.dynamic = dynamic
         self.verbose = verbose
+
         self.delay = delay
         self.timeout = timeout
         self.max_pages = max_pages
+        self.threads = max(1, threads)
 
-        self.parsed_target = urlparse(target)
+        self.proxy = proxy
+        self.insecure = insecure
+        self.user_agent = user_agent
 
-        self.domain = self.parsed_target.hostname
+        parsed = urlparse(target)
+
+        self.domain = parsed.hostname
         self.origin = (
-            self.parsed_target.scheme,
-            self.parsed_target.hostname,
-            self.parsed_target.port
+            parsed.scheme.lower(),
+            parsed.hostname.lower(),
+            parsed.port or (
+                443 if parsed.scheme == "https" else 80
+            )
         )
 
+        self.base_path = (
+            Path.cwd() / self.domain
+        )
+
+        self.base_path.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        self.target_url = target.rstrip("/") + (
+            "/" if urlparse(target).path == "" else ""
+        )
+
+        parsed = urlparse(target)
+
+        self.root_url = (
+            f"{parsed.scheme}://{parsed.netloc}/"
+        )
+
+        self.base_url = self.target_url
+
+
+        self.timestamp = str(int(time.time()))
+
+        self.output_file = (
+            self.base_path /
+            f"urls_{self.timestamp}_{self.domain}.txt"
+        )
+
+        self.paths_file = (
+            self.base_path /
+            f"paths_{self.timestamp}_{self.domain}.txt"
+        )
+
+        self.ips_file = (
+            self.base_path /
+            f"ips_{self.timestamp}_{self.domain}.txt"
+        )
+
+        self.lock = threading.Lock()
+
+        self.found_urls = set()
+        self.done_urls = set()
+
+        self.found_js = set()
+        self.found_ips = set()
+        self.found_paths = set()
+
+        # Endpoint key = (method, normalized URL)
+
+        self.endpoints = defaultdict(set)
+        self.endpoint_sources = defaultdict(set)
+
         self.session = requests.Session()
+
         self.session.trust_env = False
 
         self.session.headers.update({
-            "User-Agent": user_agent
+            "User-Agent": self.user_agent
         })
 
         self.session.verify = not insecure
@@ -103,82 +161,43 @@ class WebCrawler:
             }
 
         adapter = HTTPAdapter(
-            pool_connections=5,
-            pool_maxsize=5,
-            max_retries=0
+            pool_connections=self.threads,
+            pool_maxsize=self.threads
         )
 
         self.session.mount("http://", adapter)
         self.session.mount("https://", adapter)
 
-        self.queue = deque()
-        self.queued = set()
-        self.visited = set()
+        self.browser = None
+        self.playwright = None
+        self.page = None
 
-        self.found_urls = set()
-        self.found_js = set()
-        self.found_ips = set()
+    # --------------------------------------------------
+    # LOGGING
+    # --------------------------------------------------
 
-        # Endpoint structure:
-        #
-        # endpoint = {
-        #     "method": GET / POST / UNKNOWN,
-        #     "url": endpoint URL,
-        #     "params": set(),
-        #     "sources": set()
-        # }
+    def log(self, message):
 
-        self.endpoints = {}
+        with PRINT_LOCK:
+            print(message, flush=True)
 
-        self.script_dir = Path.cwd()
+    # --------------------------------------------------
+    # URL HELPERS
+    # --------------------------------------------------
 
-        self.output_dir = (
-            self.script_dir / self.domain
-        )
+        # --------------------------------------------------
+    # URL NORMALIZATION
+    # --------------------------------------------------
 
-        self.output_dir.mkdir(
-            parents=True,
-            exist_ok=True
-        )
-
-        timestamp = str(int(time.time()))
-
-        self.output_urls = (
-            self.output_dir /
-            f"urls_{timestamp}.txt"
-        )
-
-        self.output_js = (
-            self.output_dir /
-            f"javascript_{timestamp}.txt"
-        )
-
-        self.output_endpoints = (
-            self.output_dir /
-            f"endpoints_{timestamp}.txt"
-        )
-
-        self.output_ips = (
-            self.output_dir /
-            f"ips_{timestamp}.txt"
-        )
-
-    # ========================================================
-    # URL MANAGEMENT
-    # ========================================================
-
-    def normalize_url(self, url, current_url):
+    def normalize_url(self, url, base_url=None):
 
         if not url:
             return None
 
         url = url.strip()
-        url = url.replace("&amp;", "&")
-        url = url.replace("\\/", "/")
 
         if not url:
             return None
-
         if url.startswith((
             "javascript:",
             "data:",
@@ -188,12 +207,26 @@ class WebCrawler:
             "#"
         )):
             return None
-
+            
         try:
+            # Absolute paths must always resolve from the
+            # application root, not from the current directory.
 
-            result = urljoin(current_url, url)
+            if url.startswith("/") and not url.startswith("//"):
 
-            parsed = urlparse(result)
+                resolved = urljoin(self.root_url, url)
+
+            else:
+
+                # Relative paths resolve from the current page.
+                base = base_url or self.base_url
+
+                resolved = urljoin(base, url)
+
+            # Remove fragments.
+            resolved, _ = urldefrag(resolved)
+
+            parsed = urlparse(resolved)
 
             if parsed.scheme not in ("http", "https"):
                 return None
@@ -201,33 +234,39 @@ class WebCrawler:
             if not parsed.hostname:
                 return None
 
-            # Remove fragments, preserving query parameters.
+            # Normalize hostname comparison.
+            if not self.is_same_origin(resolved):
+                return None
 
-            result = urlunparse((
-                parsed.scheme,
-                parsed.netloc,
-                parsed.path,
-                parsed.params,
-                parsed.query,
-                ""
-            ))
+            return resolved
 
-            return result
+        except (ValueError, TypeError):
 
-        except Exception:
             return None
+
+
+
 
     def is_same_origin(self, url):
 
         parsed = urlparse(url)
 
-        return (
-            parsed.scheme,
-            parsed.hostname,
-            parsed.port
-        ) == self.origin
+        if not parsed.hostname:
+            return False
 
-    def is_skippable(self, url):
+        port = parsed.port or (
+            443 if parsed.scheme == "https" else 80
+        )
+
+        origin = (
+            parsed.scheme.lower(),
+            parsed.hostname.lower(),
+            port
+        )
+
+        return origin == self.origin
+
+    def should_skip(self, url):
 
         extension = Path(
             urlparse(url).path
@@ -235,371 +274,210 @@ class WebCrawler:
 
         return extension in SKIP_EXTENSIONS
 
-    # ========================================================
-    # ENDPOINT MANAGEMENT
-    # ========================================================
+    # --------------------------------------------------
+    # ENDPOINT STORAGE
+    # --------------------------------------------------
 
     def add_endpoint(
         self,
         url,
         method="GET",
         params=None,
-        source="unknown"
+        source="static"
     ):
 
+        url = self.normalize_url(url)
+
+        if not url or not self.is_same_origin(url):
+            return
+
+        method = method.upper()
         parsed = urlparse(url)
 
-        endpoint_url = urlunparse((
-            parsed.scheme,
-            parsed.netloc,
-            parsed.path,
-            parsed.params,
-            "",
-            ""
-        ))
+        key = (method, url)
 
-        key = (method.upper(), endpoint_url)
+        with self.lock:
 
-        if key not in self.endpoints:
-
-            self.endpoints[key] = {
-                "method": method.upper(),
-                "url": endpoint_url,
-                "params": set(),
-                "sources": set()
-            }
-
-        endpoint = self.endpoints[key]
-
-        if params:
-            endpoint["params"].update(params)
-
-        endpoint["sources"].add(source)
-
-        # Extract GET parameters from the URL.
-
-        if method.upper() == "GET":
-
-            query_params = parse_qsl(
+            # Extract GET parameters from URL
+            for name, value in parse_qsl(
                 parsed.query,
                 keep_blank_values=True
-            )
+            ):
+                self.endpoints[key].add(name)
 
-            for name, value in query_params:
-                endpoint["params"].add(name)
+            # Add discovered parameters
+            if params:
+                self.endpoints[key].update(
+                    str(p) for p in params
+                )
 
-    # ========================================================
-    # DISCOVER URL
-    # ========================================================
+            # Record discovery source
+            self.endpoint_sources[key].add(source)
 
-    def discover_url(
-        self,
-        url,
-        source="unknown",
-        method="GET",
-        params=None
-    ):
+            # Keep URL in global inventory
+            self.found_urls.add(url)
 
-        normalized = self.normalize_url(
-            url,
-            self.target
-        )
+        # Persist immediately
+        self.write_output()
 
-        if not normalized:
-            return
 
-        if not self.is_same_origin(normalized):
-            return
-
-        self.found_urls.add(normalized)
-
-        self.add_endpoint(
-            normalized,
-            method,
-            params,
-            source
-        )
-
-        if normalized.lower().endswith(
-            (".js", ".mjs")
-        ):
-            self.found_js.add(normalized)
-
-        if self.verbose:
-            log(f"[URL] {normalized}")
-
-        extension = Path(
-            urlparse(normalized).path
-        ).suffix.lower()
-
-        # Always fetch discovered JS and CSS resources.
-        # Other pages are recursively fetched in Spider mode.
-
-        should_fetch = (
-            extension in (".js", ".mjs", ".css")
-            or (
-                self.spider
-                and not self.is_skippable(normalized)
-            )
-        )
-
-        if (
-            should_fetch
-            and normalized not in self.visited
-            and normalized not in self.queued
-        ):
-
-            if len(self.visited) + len(self.queued) < self.max_pages:
-                self.queue.append(normalized)
-                self.queued.add(normalized)
-
-    # ========================================================
+    # --------------------------------------------------
     # HTTP REQUEST
-    # ========================================================
+    # --------------------------------------------------
 
-    def request(self, url):
+    def make_request(self, url):
 
         try:
 
             response = self.session.get(
                 url,
                 timeout=self.timeout,
-                allow_redirects=True,
-                stream=True
+                allow_redirects=True
             )
 
-            # Do not download unlimited response bodies.
+            for redirect in response.history:
+                self.add_endpoint(
+                    redirect.url,
+                    method="GET",
+                    source="redirect"
+                )
 
-            max_size = 5 * 1024 * 1024
-
-            content_length = response.headers.get(
-                "Content-Length"
+            final_url = self.normalize_url(
+                response.url
             )
 
-            if content_length:
-                if int(content_length) > max_size:
-                    log(f"[!] Response too large: {url}")
-                    response.close()
-                    return None
+            if final_url:
+                self.add_endpoint(
+                    final_url,
+                    method="GET",
+                    source="http"
+                )
 
-            content = bytearray()
-
-            for chunk in response.iter_content(16384):
-
-                content.extend(chunk)
-
-                if len(content) > max_size:
-                    log(f"[!] Response too large: {url}")
-                    response.close()
-                    return None
-
-            response._content = bytes(content)
-
-            response.close()
+            self.write_output()
 
             return response
 
         except requests.RequestException as error:
-
-            log(f"[-] Request error: {url}")
-            log(f"    {error}")
+            self.write_output()
+            self.log(
+                f"[!] Request error: {url} ({error})"
+            )
 
             return None
 
-    # ========================================================
-    # HTML PARSER
-    # ========================================================
+    # --------------------------------------------------
+    # HTML PARSING
+    # --------------------------------------------------
 
     def parse_html(self, content, current_url):
+
+        if not content:
+            return
 
         soup = BeautifulSoup(
             content,
             "html.parser"
         )
 
-        # Standard links and resources.
+        # Extract links and resources.
 
-        attributes = [
-            ("a", "href"),
-            ("link", "href"),
-            ("script", "src"),
-            ("iframe", "src"),
-            ("frame", "src"),
-            ("img", "src"),
-            ("source", "src"),
-            ("video", "src"),
-            ("audio", "src"),
-            ("object", "data"),
-            ("embed", "src")
-        ]
+        for tag in soup.find_all(True):
 
-        for tag_name, attribute in attributes:
-
-            for tag in soup.find_all(tag_name):
+            for attribute in STATIC_ATTRIBUTES:
 
                 value = tag.get(attribute)
 
-                if value:
-
-                    self.discover_url(
-                        value,
-                        source="html"
-                    )
-
-        # Forms: observe GET and POST parameters.
-        # Forms are NOT submitted.
-
-        for form in soup.find_all("form"):
-
-            action = form.get("action") or current_url
-
-            method = form.get(
-                "method",
-                "GET"
-            ).upper()
-
-            if method not in ("GET", "POST"):
-                continue
-
-            form_url = self.normalize_url(
-                action,
-                current_url
-            )
-
-            if not form_url:
-                continue
-
-            if not self.is_same_origin(form_url):
-                continue
-
-            params = set()
-
-            for field in form.find_all([
-                "input",
-                "select",
-                "textarea",
-                "button"
-            ]):
-
-                name = field.get("name")
-
-                if not name:
+                if not value:
                     continue
-
-                # Ignore disabled fields and submit controls.
-                if field.has_attr("disabled"):
-                    continue
-
-                field_type = field.get(
-                    "type",
-                    ""
-                ).lower()
-
-                if field_type in (
-                    "submit",
-                    "button",
-                    "reset",
-                    "image",
-                    "file"
-                ):
-                    continue
-
-                params.add(name)
-
-            self.add_endpoint(
-                form_url,
-                method=method,
-                params=params,
-                source="html_form"
-            )
-
-            self.found_urls.add(form_url)
-
-            log(
-                f"[FORM] {method} {form_url} "
-                f"({len(params)} parameter(s))"
-            )
-
-    # ========================================================
-    # JAVASCRIPT PARSER
-    # ========================================================
-
-    def parse_javascript(self, content, current_url):
-
-        patterns = [
-
-            # import ... from "..."
-            r'''import\s+.*?\s+from\s*["']([^"']+)["']''',
-
-            # import("...")
-            r'''import\s*\(\s*["']([^"']+)["']\s*\)''',
-
-            # export ... from "..."
-            r'''export\s+.*?\s+from\s*["']([^"']+)["']''',
-
-            # fetch("...")
-            r'''fetch\s*\(\s*["']([^"']+)["']''',
-
-            # axios.get("...")
-            r'''axios\.(?:get|post|put|delete|patch)\s*\(\s*["']([^"']+)["']''',
-
-            # XHR open("GET", "...")
-            r'''\.open\s*\(\s*["'](?:GET|POST|PUT|DELETE|PATCH)["']\s*,\s*["']([^"']+)["']''',
-
-            # Absolute HTTP URLs.
-            r'''["']((?:https?:)?//[^"']+)["']''',
-
-            # Relative API paths.
-            r'''["']((?:/|\./|\.\./)[^"']+)["']'''
-        ]
-
-        discovered = set()
-
-        for pattern in patterns:
-
-            matches = re.findall(
-                pattern,
-                content,
-                re.IGNORECASE
-            )
-
-            for match in matches:
 
                 url = self.normalize_url(
-                    match,
+                    value,
                     current_url
                 )
 
                 if not url:
                     continue
 
-                if not self.is_same_origin(url):
-                    continue
+                self.add_endpoint(
+                    url,
+                    method="GET",
+                    source="html"
+                )
 
-                discovered.add(url)
+                if Path(
+                    urlparse(url).path
+                ).suffix.lower() in JS_EXTENSIONS:
 
-        for url in discovered:
+                    self.found_js.add(url)
 
-            # Static JS routes are not automatically assumed
-            # to use GET or POST.
+        # Extract form parameter names without submitting forms.
 
-            self.discover_url(
-                url,
-                source="javascript",
-                method="UNKNOWN"
+        for form in soup.find_all("form"):
+
+            action = form.get("action") or current_url
+
+            method = form.get("method", "GET").upper()
+
+            if method not in ("GET", "POST"):
+                continue
+
+            action_url = self.normalize_url(
+                action,
+                current_url
             )
 
-    # ========================================================
-    # CSS PARSER
-    # ========================================================
+            if not action_url:
+                continue
 
-    def parse_css(self, content, current_url):
+            names = set()
+
+            for element in form.find_all(
+                ["input", "select", "textarea", "button"]
+            ):
+
+                name = element.get("name")
+
+                if name:
+                    names.add(name)
+
+            self.add_endpoint(
+                action_url,
+                method=method,
+                params=names,
+                source="html_form"
+            )
+
+        # Extract potential URLs from inline scripts.
+
+        for script in soup.find_all("script"):
+
+            script_content = script.string
+
+            if not script_content:
+                continue
+
+            self.parse_javascript(
+                script_content,
+                current_url
+            )
+        self.write_output()
+
+
+    # --------------------------------------------------
+    # JAVASCRIPT ANALYSIS
+    # --------------------------------------------------
+
+    def parse_javascript(self, content, current_url):
+
+        if not content:
+            return
 
         patterns = [
-
-            r'''url\(\s*["']?([^)"']+)["']?\s*\)''',
-
-            r'''@import\s+["']([^"']+)["']'''
+            r"""["'](https?://[^"' ]+)["']""",
+            r"""["'](/[^"' ]+)["']""",
+            r"""(?:fetch|axios\.get|axios\.post)\s*\(\s*["']([^"']+)""",
+            r"""(?:url|endpoint|baseURL)\s*[:=]\s*["']([^"']+)""",
+            r"""import\s*\(\s*["']([^"']+\.m?js)"""
         ]
 
         for pattern in patterns:
@@ -610,330 +488,645 @@ class WebCrawler:
                 re.IGNORECASE
             ):
 
-                self.discover_url(
+                url = self.normalize_url(
                     match,
-                    source="css"
+                    current_url
                 )
 
-    # ========================================================
+                if url and self.is_same_origin(url):
+
+                    self.add_endpoint(
+                        url,
+                        method="GET",
+                        source="javascript"
+                    )
+
+                    if urlparse(url).path.lower().endswith(
+                        (".js", ".mjs")
+                    ):
+                        self.found_js.add(url)
+
+        self.write_output()
+
+
+    # --------------------------------------------------
+    # JS FILE DOWNLOAD AND SCAN
+    # --------------------------------------------------
+
+    def scan_js_files(self):
+
+        pending = list(self.found_js)
+
+        scanned = set()
+
+        while pending:
+
+            url = pending.pop(0)
+
+            if url in scanned:
+                continue
+
+            if not self.is_same_origin(url):
+                continue
+
+            scanned.add(url)
+
+            self.log(f"[JS] Scanning {url}")
+
+            response = self.make_request(url)
+
+            if not response:
+                continue
+
+            if response.status_code != 200:
+                continue
+
+            content_type = response.headers.get(
+                "content-type", ""
+            ).lower()
+
+            if (
+                "javascript" not in content_type
+                and "text/plain" not in content_type
+                and not urlparse(url).path.lower().endswith(
+                    (".js", ".mjs")
+                )
+            ):
+                continue
+
+            self.parse_javascript(
+                response.text,
+                url
+            )
+
+            self.write_output()
+
+            for discovered in self.found_js:
+
+                if discovered not in scanned:
+                    pending.append(discovered)
+
+    # --------------------------------------------------
     # IP EXTRACTION
-    # ========================================================
+    # --------------------------------------------------
 
     def extract_ips(self, content):
 
-        pattern = (
-            r'(?<![\d.])'
-            r'(?:\d{1,3}\.){3}\d{1,3}'
-            r'(?![\d.])'
+        if not content:
+            return
+
+        candidates = re.findall(
+            r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
+            content
         )
 
-        import ipaddress
-
-        for ip in re.findall(pattern, content):
+        for candidate in candidates:
 
             try:
-                ipaddress.ip_address(ip)
-                self.found_ips.add(ip)
+
+                ip = ipaddress.ip_address(candidate)
+
+                if ip.version == 4:
+                    self.found_ips.add(candidate)
 
             except ValueError:
-                pass
+                continue
 
-    # ========================================================
-    # CONTENT PROCESSING
-    # ========================================================
+    # --------------------------------------------------
+    # DYNAMIC BROWSER
+    # --------------------------------------------------
 
-    def process_response(self, response):
+    def start_browser(self):
 
-        current_url = response.url
+        try:
 
-        if not self.is_same_origin(current_url):
+            from playwright.sync_api import sync_playwright
+
+        except ImportError:
+
+            raise RuntimeError(
+                "Playwright missing. Install with: "
+                "pip install playwright && "
+                "playwright install chromium"
+            )
+
+        self.playwright = sync_playwright().start()
+
+        launch_options = {
+            "headless": True
+        }
+
+        if self.proxy:
+            launch_options["proxy"] = {
+                "server": self.proxy
+            }
+
+        self.browser = (
+            self.playwright.chromium.launch(
+                **launch_options
+            )
+        )
+
+        context = self.browser.new_context(
+            ignore_https_errors=self.insecure,
+            user_agent=self.user_agent
+        )
+
+        self.page = context.new_page()
+
+        self.page.on(
+            "request",
+            self.capture_browser_request
+        )
+
+        self.log("[+] Dynamic browser started")
+
+    def capture_browser_request(self, request):
+
+        url = self.normalize_url(request.url)
+
+        if not url or not self.is_same_origin(url):
             return
 
-        content_type = response.headers.get(
-            "Content-Type",
-            ""
+        method = request.method.upper()
+
+        if method not in (
+            "GET",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE"
+        ):
+            return
+
+        params = set()
+
+        parsed = urlparse(url)
+
+        for name, value in parse_qsl(
+            parsed.query,
+            keep_blank_values=True
+        ):
+            params.add(name)
+
+        body = request.post_data
+
+        content_type = request.headers.get(
+            "content-type", ""
         ).lower()
 
-        content = response.text
+        if body and method in ("POST", "PUT", "PATCH"):
 
-        self.extract_ips(content)
+            if (
+                "application/x-www-form-urlencoded"
+                in content_type
+            ):
 
-        parsed_path = urlparse(
-            current_url
-        ).path.lower()
+                for name, value in parse_qsl(
+                    body,
+                    keep_blank_values=True
+                ):
+                    params.add(name)
 
-        # Explicit extension detection.
+            elif "multipart/form-data" in content_type:
 
-        if parsed_path.endswith((".js", ".mjs")):
+                for match in re.findall(
+                    r'name="([^"]+)"',
+                    body
+                ):
+                    params.add(match)
 
-            self.parse_javascript(
-                content,
-                current_url
+            elif "application/json" in content_type:
+
+                # Extract JSON key names without storing values.
+
+                def extract_keys(obj):
+
+                    if isinstance(obj, dict):
+
+                        for key, value in obj.items():
+                            params.add(str(key))
+                            extract_keys(value)
+
+                    elif isinstance(obj, list):
+
+                        for item in obj:
+                            extract_keys(item)
+
+                try:
+
+                    import json
+
+                    extract_keys(json.loads(body))
+
+                except (ValueError, TypeError):
+                    pass
+
+        self.add_endpoint(
+            url,
+            method=method,
+            params=params,
+            source="browser_network"
+        )
+
+        path = parsed.path.lower()
+
+        if path.endswith((".js", ".mjs")):
+            self.found_js.add(url)
+
+        if self.verbose:
+            self.log(
+                f"[DYNAMIC] {method} {url}"
             )
 
+        self.write_output()
+
+    def dynamic_visit(self, url):
+
+        if not self.page:
             return
 
-        if parsed_path.endswith(".css"):
-
-            self.parse_css(
-                content,
-                current_url
-            )
-
+        if not self.is_same_origin(url):
             return
 
-        # Content-Type detection.
+        try:
 
-        if (
-            "javascript" in content_type
-            or "ecmascript" in content_type
-        ):
-
-            self.parse_javascript(
-                content,
-                current_url
+            self.log(
+                f"[BROWSER] Visiting {url}"
             )
 
-        elif "text/css" in content_type:
-
-            self.parse_css(
-                content,
-                current_url
+            self.page.goto(
+                url,
+                wait_until="domcontentloaded",
+                timeout=self.timeout * 1000
             )
 
-        elif (
-            "html" in content_type
-            or not content_type
-        ):
+            self.page.wait_for_timeout(
+                1500
+            )
+
+            content = self.page.content()
 
             self.parse_html(
                 content,
-                current_url
+                self.page.url
             )
 
-    # ========================================================
-    # OUTPUT
-    # ========================================================
+            self.add_endpoint(
+                self.page.url,
+                method="GET",
+                source="browser_navigation"
+            )
 
-    def write_output(self):
+        except Exception as error:
 
-        # All discovered URLs.
+            self.log(
+                f"[!] Browser error: {error}"
+            )
 
-        with open(
-            self.output_urls,
-            "w",
-            encoding="utf-8"
-        ) as file:
+    def stop_browser(self):
 
-            for url in sorted(self.found_urls):
-                file.write(url + "\n")
+        if self.browser:
+            self.browser.close()
 
-        # JavaScript files.
+        if self.playwright:
+            self.playwright.stop()
 
-        with open(
-            self.output_js,
-            "w",
-            encoding="utf-8"
-        ) as file:
+    # --------------------------------------------------
+    # CRAWLER
+    # --------------------------------------------------
 
-            for url in sorted(self.found_js):
-                file.write(url + "\n")
+    def crawl(self):
 
-        # Raw endpoint inventory.
+        queue = [self.target]
 
-        with open(
-            self.output_endpoints,
-            "w",
-            encoding="utf-8"
-        ) as file:
+        while queue and len(self.done_urls) < self.max_pages:
 
-            for key in sorted(self.endpoints):
+            url = queue.pop(0)
 
-                endpoint = self.endpoints[key]
+            url = self.normalize_url(url)
 
-                file.write(
-                    f"{endpoint['method']} "
-                    f"{endpoint['url']}\n"
-                )
-
-                if endpoint["params"]:
-
-                    file.write(
-                        "    Parameters: "
-                        + ", ".join(
-                            sorted(endpoint["params"])
-                        )
-                        + "\n"
-                    )
-
-                if endpoint["sources"]:
-
-                    file.write(
-                        "    Sources: "
-                        + ", ".join(
-                            sorted(endpoint["sources"])
-                        )
-                        + "\n"
-                    )
-
-                file.write("\n")
-
-        # Potential IPs.
-
-        with open(
-            self.output_ips,
-            "w",
-            encoding="utf-8"
-        ) as file:
-
-            for ip in sorted(self.found_ips):
-                file.write(ip + "\n")
-
-    # ========================================================
-    # MAIN LOOP
-    # ========================================================
-
-    def run(self):
-
-        log("[*] Web Endpoint Discovery")
-        log(f"[*] Target: {self.target}")
-        log(f"[*] Spider: {self.spider}")
-        log(f"[*] Delay: {self.delay}s")
-        log(f"[*] Maximum pages: {self.max_pages}")
-
-        log("-" * 60)
-
-        self.discover_url(
-            self.target,
-            source="target"
-        )
-
-        # Initial target is always scanned.
-
-        while self.queue:
-
-            url = self.queue.popleft()
-            self.queued.discard(url)
-
-            if url in self.visited:
+            if not url:
                 continue
 
-            if len(self.visited) >= self.max_pages:
-                log("[!] Maximum page limit reached")
-                break
+            if url in self.done_urls:
+                continue
 
-            self.visited.add(url)
+            if not self.is_same_origin(url):
+                continue
+
+            if self.should_skip(url):
+                continue
+
+            self.done_urls.add(url)
+
+            self.log(
+                f"\n[+] Scanning {url}"
+            )
+
+            response = self.make_request(url)
+
+            if not response:
+                continue
+
+            self.extract_ips(
+                response.text
+            )
+
+            content_type = response.headers.get(
+                "content-type", ""
+            ).lower()
+
+            if (
+                "html" in content_type
+                or not content_type
+            ):
+
+                self.parse_html(
+                    response.text,
+                    response.url
+                )
+
+            if self.dynamic:
+
+                self.dynamic_visit(url)
+
+            self.write_output()
 
             if self.delay:
                 time.sleep(self.delay)
 
-            log("")
-            log(f"[+] Scanning: {url}")
+            if self.spider:
 
-            response = self.request(url)
+                for discovered in sorted(
+                    self.found_urls
+                ):
 
-            if response is None:
-                continue
+                    if (
+                        discovered not in self.done_urls
+                        and discovered not in queue
+                        and self.is_same_origin(discovered)
+                        and not self.should_skip(discovered)
+                    ):
 
-            log(
-                f"[HTTP] {response.status_code} "
-                f"{response.url}"
+                        queue.append(discovered)
+
+            else:
+                break
+
+        # Scan all discovered JS files.
+
+        self.scan_js_files()
+
+    # --------------------------------------------------
+    # OUTPUT
+    # --------------------------------------------------
+
+    def write_output(self):
+
+        with self.lock:
+
+            def safe_write(filepath, lines):
+
+                temp_file = str(filepath) + ".tmp"
+
+                try:
+                    with open(temp_file, "w", encoding="utf-8") as f:
+                        f.writelines(lines)
+                        f.flush()
+                        os.fsync(f.fileno())
+
+                    os.replace(temp_file, filepath)
+
+                except OSError as error:
+
+                    self.log(
+                        f"[!] Unable to write {filepath}: {error}"
+                    )
+
+                    try:
+                        if os.path.exists(temp_file):
+                            os.remove(temp_file)
+                    except OSError:
+                        pass
+
+            # --------------------------------------------------
+            # ALL DISCOVERED URLS
+            # --------------------------------------------------
+
+            output_lines = []
+
+            all_urls = set(self.found_urls)
+
+            # Include every URL registered in endpoints,
+            # whether scanned or not.
+
+            for method, url in self.endpoints:
+                all_urls.add(url)
+
+            # Deduplicate and sort alphabetically (case-insensitive).
+
+            for url in sorted(all_urls, key=str.lower):
+
+                matching_endpoints = [
+                    (method, endpoint_url)
+                    for method, endpoint_url in self.endpoints
+                    if endpoint_url == url
+                ]
+
+                if matching_endpoints:
+
+                    for method, endpoint_url in sorted(matching_endpoints):
+
+                        params = sorted(
+                            self.endpoints[(method, endpoint_url)]
+                        )
+
+                        sources = sorted(
+                            self.endpoint_sources[(method, endpoint_url)]
+                        )
+
+                        output_lines.append(
+                            f"{method} {url}\n"
+                        )
+
+                        if params:
+                            output_lines.append(
+                                "    Parameters: "
+                                + ", ".join(params)
+                                + "\n"
+                            )
+
+                        if sources:
+                            output_lines.append(
+                                "    Sources: "
+                                + ", ".join(sources)
+                                + "\n"
+                            )
+
+                        output_lines.append("\n")
+
+                else:
+
+                    # URL discovered but not yet associated
+                    # with an HTTP request.
+
+                    output_lines.append(
+                        f"GET {url}\n\n"
+                    )
+
+            safe_write(
+                self.output_file,
+                output_lines
             )
 
-            self.process_response(response)
+            # --------------------------------------------------
+            # POTENTIAL PATHS
+            # --------------------------------------------------
 
-            # Save progressively.
+            safe_write(
+                self.paths_file,
+                [
+                    path + "\n"
+                    for path in sorted(
+                        set(self.found_paths),
+                        key=str.lower
+                    )
+                ]
+            )
+
+            # --------------------------------------------------
+            # DISCOVERED IP ADDRESSES
+            # --------------------------------------------------
+
+            safe_write(
+                self.ips_file,
+                [
+                    ip + "\n"
+                    for ip in sorted(
+                        set(self.found_ips)
+                    )
+                ]
+            )
+
+
+    # --------------------------------------------------
+    # RUN
+    # --------------------------------------------------
+
+    def run(self):
+
+        self.log("[*] WebCrawler")
+        self.log(f"[*] Target: {self.target}")
+        self.log(f"[*] Spider: {self.spider}")
+        self.log(f"[*] Dynamic: {self.dynamic}")
+        self.log(f"[*] Max pages: {self.max_pages}")
+
+        try:
+
+            if self.dynamic:
+                self.start_browser()
+
+            self.crawl()
+
+        finally:
+
+            self.stop_browser()
 
             self.write_output()
 
-        self.write_output()
+        self.log("\n" + "=" * 60)
 
-        log("")
-        log("=" * 60)
-        log("[+] SCAN COMPLETED")
-        log("=" * 60)
+        self.log(
+            f"[+] URLs discovered: {len(self.endpoints)}"
+        )
 
-        log(f"[+] URLs discovered: {len(self.found_urls)}")
-        log(f"[+] JS files: {len(self.found_js)}")
-        log(f"[+] Endpoints: {len(self.endpoints)}")
-        log(f"[+] IPs: {len(self.found_ips)}")
-        log("")
-        log(f"[+] URLs: {self.output_urls}")
-        log(f"[+] JavaScript: {self.output_js}")
-        log(f"[+] Endpoints: {self.output_endpoints}")
-        log(f"[+] IPs: {self.output_ips}")
+        self.log(
+            f"[+] JavaScript files: {len(self.found_js)}"
+        )
 
+        self.log(
+            f"[+] Pages visited: {len(self.done_urls)}"
+        )
 
-# ============================================================
-# ARGUMENTS
-# ============================================================
+        self.log(
+            f"[+] Output: {self.output_file}"
+        )
+
+        self.log("=" * 60)
 
 def main():
 
     parser = argparse.ArgumentParser(
-        description="Web URL, Endpoint and Parameter Discovery"
+        description="HTTP and Dynamic Web Crawler"
     )
 
     parser.add_argument(
         "url",
-        help="Target URL (authorized testing only)"
+        help="Target URL"
     )
 
     parser.add_argument(
         "-s",
         "--spider",
         action="store_true",
-        help="Recursively crawl internal pages"
+        help="Enable recursive crawling"
+    )
+
+    parser.add_argument(
+        "--dynamic",
+        action="store_true",
+        help="Enable Playwright browser mode"
     )
 
     parser.add_argument(
         "-v",
         "--verbose",
-        action="store_true",
-        help="Display discovered URLs"
+        action="store_true"
     )
 
     parser.add_argument(
         "-d",
         "--delay",
         type=float,
-        default=0.3,
-        help="Delay between requests (default: 0.3)"
+        default=0.3
     )
 
     parser.add_argument(
         "-t",
         "--timeout",
         type=int,
-        default=15,
-        help="HTTP timeout (default: 15)"
+        default=15
     )
 
     parser.add_argument(
-        "-x",
-        "--proxy",
-        help="HTTP proxy (Burp/ZAP)"
-    )
-
-    parser.add_argument(
-        "-k",
-        "--insecure",
-        action="store_true",
-        help="Disable TLS verification"
-    )
-
-    parser.add_argument(
-        "-A",
-        "--user-agent",
-        default=DEFAULT_USER_AGENT,
-        help="Custom User-Agent"
+        "-w",
+        "--threads",
+        type=int,
+        default=1
     )
 
     parser.add_argument(
         "--max-pages",
         type=int,
-        default=1000,
-        help="Maximum number of fetched resources"
+        default=1000
+    )
+
+    parser.add_argument(
+        "-x",
+        "--proxy"
+    )
+
+    parser.add_argument(
+        "-k",
+        "--insecure",
+        action="store_true"
+    )
+
+    parser.add_argument(
+        "-A",
+        "--user-agent",
+        default=DEFAULT_USER_AGENT
     )
 
     args = parser.parse_args()
@@ -944,42 +1137,24 @@ def main():
         parsed.scheme not in ("http", "https")
         or not parsed.hostname
     ):
+
         parser.error("Invalid target URL")
-
-    if args.delay < 0:
-        parser.error("Delay cannot be negative")
-
-    if args.timeout <= 0 or args.max_pages <= 0:
-        parser.error("Timeout and max-pages must be positive")
 
     crawler = WebCrawler(
         target=args.url,
         spider=args.spider,
+        dynamic=args.dynamic,
         verbose=args.verbose,
         delay=args.delay,
         timeout=args.timeout,
         proxy=args.proxy,
         insecure=args.insecure,
         user_agent=args.user_agent,
-        max_pages=args.max_pages
+        max_pages=args.max_pages,
+        threads=args.threads
     )
 
-    try:
-
-        crawler.run()
-
-    except KeyboardInterrupt:
-
-        print("\n[!] Scan interrupted")
-
-        crawler.write_output()
-
-        print("[+] Partial results saved")
-
-    finally:
-
-        crawler.session.close()
-
+    crawler.run()
 
 if __name__ == "__main__":
     main()
