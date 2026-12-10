@@ -2,27 +2,31 @@
 Python script to find URLs from a web page and spidering a website
 
 ```
-$ python3 findUrls.py -h
-usage: findUrls.py [-h] [-s] [-v] [-d DELAY] [-t TIMEOUT] [-x PROXY] [-k] [-A USER_AGENT] [--max-pages MAX_PAGES] url
+$ python3 findUrl.py -h                          
+usage: findurl.py [-h] [-s] [-D DEPTH] [--dynamic] [-v] [-d DELAY] [-t TIMEOUT] [-w THREADS]
+                  [--max-pages MAX_PAGES] [-x PROXY] [-k] [-A USER_AGENT]
+                  url
 
-Web URL, Endpoint and Parameter Discovery
+HTTP and Dynamic Web Crawler
 
 positional arguments:
-  url                   Target URL (authorized testing only)
+  url                   Target URL
 
 options:
   -h, --help            show this help message and exit
-  -s, --spider          Recursively crawl internal pages
-  -v, --verbose         Display discovered URLs
-  -d, --delay DELAY     Delay between requests (default: 0.3)
+  -s, --spider          Recursive crawl (unlimited depth)
+  -D, --depth DEPTH     Maximum depth: 0 = target only, 1 = target + what it references (default without -s), N =
+                        N levels
+  --dynamic             Enable Playwright browser mode (forces 1 thread)
+  -v, --verbose
+  -d, --delay DELAY     Delay in seconds after each resource, per thread
   -t, --timeout TIMEOUT
-                        HTTP timeout (default: 15)
-  -x, --proxy PROXY     HTTP proxy (Burp/ZAP)
-  -k, --insecure        Disable TLS verification
-  -A, --user-agent USER_AGENT
-                        Custom User-Agent
+  -w, --threads THREADS
+                        Concurrent workers (ignored with --dynamic)
   --max-pages MAX_PAGES
-                        Maximum number of fetched resources
+  -x, --proxy PROXY
+  -k, --insecure
+  -A, --user-agent USER_AGENT
 ```
 
 ## Features
