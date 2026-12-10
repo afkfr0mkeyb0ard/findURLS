@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import gzip
 import ipaddress
 import json
 import os
@@ -541,6 +542,45 @@ class WebCrawler:
 
     def capture_browser_request(self, request):
 
+        # This runs inside Playwright's event dispatch. An exception that
+        # escapes here breaks the sync API for the rest of the session,
+        # so everything is guarded.
+        try:
+            self._capture_browser_request(request)
+
+        except Exception as error:
+            self.log(f"[!] Request capture error: {error}")
+
+    @staticmethod
+    def request_body_text(request):
+        """
+        Body as text, tolerant to binary payloads.
+        post_data decodes as UTF-8 and crashes on binary bodies,
+        so the raw buffer is used instead.
+        """
+
+        try:
+            raw = request.post_data_buffer
+
+        except Exception:
+            return None
+
+        if not raw:
+            return None
+
+        encoding = request.headers.get("content-encoding", "").lower()
+
+        if "gzip" in encoding:
+            try:
+                raw = gzip.decompress(raw)
+
+            except (OSError, EOFError):
+                pass
+
+        return raw.decode("utf-8", errors="replace")
+
+    def _capture_browser_request(self, request):
+
         url = self.normalize_url(request.url)
 
         if not url:
@@ -561,7 +601,7 @@ class WebCrawler:
         ):
             params.add(name)
 
-        body = request.post_data
+        body = self.request_body_text(request)
 
         content_type = request.headers.get(
             "content-type", ""
