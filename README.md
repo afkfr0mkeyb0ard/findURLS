@@ -2,8 +2,8 @@
 Python script to find URLs from a web page and spidering a website
 
 ```
-$ python3 findUrl.py -h                          
-usage: findurl.py [-h] [-s] [-D DEPTH] [--dynamic] [-v] [-d DELAY] [-t TIMEOUT] [-w THREADS]
+$ python3 findurls.py -h                          
+usage: findurls.py [-h] [-s] [-D DEPTH] [--dynamic] [-v] [-d DELAY] [-t TIMEOUT] [-w THREADS]
                   [--max-pages MAX_PAGES] [-x PROXY] [-k] [-A USER_AGENT]
                   url
 
